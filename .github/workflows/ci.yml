@@ -15,7 +15,8 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    # Tests take about six minutes. The exercise gate alone takes another 13 minutes.
+    timeout-minutes: 35
     services:
       paradedb:
         image: paradedb/paradedb:0.26.1-pg18
@@ -80,3 +81,4 @@ jobs:
           test "$status" = 404 || { cat served.log; echo "POST /api/spike answered $status, not 404"; exit 1; }
           test "$cron" = 401 || { cat served.log; echo "GET /api/cron/relay without the secret answered $cron, not 401"; exit 1; }
       - run: pnpm ex gate
+        timeout-minutes: 24
