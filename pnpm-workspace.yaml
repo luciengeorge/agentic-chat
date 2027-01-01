@@ -2,7 +2,7 @@ patchedDependencies:
   "@workflow/builders@5.0.4": patches/@workflow__builders@5.0.4.patch
 overrides:
   "devalue@5": "5.9.3"
-  "minimatch@>=7 <11": "11.0.10"
+  "minimatch@>=7 <11.0.33": "11.0.33"
   "nanoid@5": "5.1.16"
   "postcss-selector-parser@6": "6.1.6"
   "semver@7": "7.8.6"
