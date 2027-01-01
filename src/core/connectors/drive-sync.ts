@@ -1,4 +1,4 @@
-import { and, eq, ne, notInArray } from "drizzle-orm";
+import { and, eq, ne, sql } from "drizzle-orm";
 
 import type { Connector, SourceFile } from "#learn/connectors/types";
 import type { Tx } from "@/db/tenant";
@@ -66,7 +66,10 @@ export async function fullSync(tx: Tx, tenantId: string, source: Connector): Pro
       and(
         eq(documents.source, SOURCE),
         ne(documents.status, "deleted"),
-        seen.length ? notInArray(documents.externalId, seen) : undefined,
+        // A single bound value avoids one Postgres parameter per file.
+        seen.length
+          ? sql`${documents.externalId} NOT IN (SELECT jsonb_array_elements_text(${JSON.stringify(seen)}::jsonb))`
+          : undefined,
       ),
     );
   for (const { externalId } of gone) await deleteFile(tx, externalId, report);

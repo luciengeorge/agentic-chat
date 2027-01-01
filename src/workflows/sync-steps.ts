@@ -11,6 +11,7 @@ import { syncState } from "@/db/schema";
 import { type Tx, withTenant } from "@/db/tenant";
 import { createLogger } from "@/lib/logger";
 
+import { fetchDriveSnapshot } from "./drive-snapshot";
 import { appUrl, asStep, CONNECTOR, connectorFor, graphFor, ingestStart, sha256Hex } from "./sync-common";
 
 const logger = createLogger("workflows.sync");
@@ -33,6 +34,16 @@ claimOutboxRow.maxRetries = 3;
 /** One sync of a tenant at a time: a second waits for the first's transaction to end. */
 async function lockTenantSync(tx: Tx, tenantId: string) {
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${syncPartition(tenantId)}, 0))`);
+}
+
+// Include the exact row revision: consecutive syncs can return the same
+// cursor and commit within one JavaScript millisecond.
+async function driveRevision(tx: Tx) {
+  const [state] = await tx
+    .select({ deltaToken: syncState.deltaToken, revision: sql<string>`xmin::text` })
+    .from(syncState)
+    .where(and(eq(syncState.connector, CONNECTOR), eq(syncState.scope, DRIVE)));
+  return state;
 }
 
 async function driveState(tx: Tx) {
@@ -70,22 +81,29 @@ export async function syncDrive(tenantId: string, mode: "full" | "delta") {
   const summary = await asStep(async () => {
     const source = await connectorFor(tenantId);
     const runId = getWorkflowMetadata().workflowRunId;
+    const before = await withTenant(tenantId, driveRevision);
+    let cursor = mode === "delta" ? before?.deltaToken || undefined : undefined;
+    let snapshot: Awaited<ReturnType<typeof fetchDriveSnapshot>>;
+    try {
+      snapshot = await fetchDriveSnapshot(source, cursor);
+    } catch (error) {
+      if (!cursor || !(error instanceof ResyncRequiredError)) throw error;
+      logger.warn("delta link expired: resyncing", { tenantId });
+      cursor = undefined;
+      snapshot = await fetchDriveSnapshot(source);
+    }
+
     return withTenant(tenantId, async (tx) => {
       await lockTenantSync(tx, tenantId);
-      await setSyncRun(tx, runId);
-      const state = await driveState(tx);
-      let ran: "full" | "delta" = mode === "delta" && state?.deltaToken ? "delta" : "full";
-      let report;
-      if (ran === "delta") {
-        try {
-          report = await deltaSync(tx, tenantId, source, state!.deltaToken!);
-        } catch (error) {
-          if (!(error instanceof ResyncRequiredError)) throw error;
-          logger.warn("delta link expired: resyncing", { tenantId });
-          ran = "full";
-        }
+      const state = await driveRevision(tx);
+      // A competing sync may have committed while Graph was responding.
+      // Let the workflow retry from the new cursor before applying any writes.
+      if (state?.revision !== before?.revision || state?.deltaToken !== before?.deltaToken) {
+        throw new Error("Drive advanced during fetch, retry sync");
       }
-      report ??= await fullSync(tx, tenantId, source);
+      await setSyncRun(tx, runId);
+      const ran: "full" | "delta" = cursor ? "delta" : "full";
+      const report = cursor ? await deltaSync(tx, tenantId, snapshot, cursor) : await fullSync(tx, tenantId, snapshot);
 
       const now = new Date();
       await tx
