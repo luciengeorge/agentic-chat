@@ -11,6 +11,7 @@ import { syncState } from "@/db/schema";
 import { type Tx, withTenant } from "@/db/tenant";
 import { createLogger } from "@/lib/logger";
 
+import { withDriveLease } from "./drive-lease";
 import { fetchDriveSnapshot } from "./drive-snapshot";
 import { appUrl, asStep, CONNECTOR, connectorFor, graphFor, ingestStart, sha256Hex } from "./sync-common";
 
@@ -78,22 +79,31 @@ syncDirectory.maxRetries = 5;
  */
 export async function syncDrive(tenantId: string, mode: "full" | "delta") {
   "use step";
-  const summary = await asStep(async () => {
+  const summary = await asStep(() => stageAndApplyDrive(tenantId, mode));
+  if (!summary) return null;
+  kickRelay();
+  logger.info("drive synced", { tenantId, ...summary });
+  return summary;
+}
+syncDrive.maxRetries = 5;
+
+async function stageAndApplyDrive(tenantId: string, mode: "full" | "delta") {
+  return withDriveLease(tenantId, async (heartbeat) => {
     const source = await connectorFor(tenantId);
     const runId = getWorkflowMetadata().workflowRunId;
     const before = await withTenant(tenantId, driveRevision);
     let cursor = mode === "delta" ? before?.deltaToken || undefined : undefined;
     let snapshot: Awaited<ReturnType<typeof fetchDriveSnapshot>>;
     try {
-      snapshot = await fetchDriveSnapshot(source, cursor);
+      snapshot = await fetchDriveSnapshot(source, cursor, heartbeat);
     } catch (error) {
       if (!cursor || !(error instanceof ResyncRequiredError)) throw error;
       logger.warn("delta link expired: resyncing", { tenantId });
       cursor = undefined;
-      snapshot = await fetchDriveSnapshot(source);
+      snapshot = await fetchDriveSnapshot(source, undefined, heartbeat);
     }
 
-    return withTenant(tenantId, async (tx) => {
+    return async (tx: Tx) => {
       await lockTenantSync(tx, tenantId);
       const state = await driveRevision(tx);
       // A competing sync may have committed while Graph was responding.
@@ -137,13 +147,9 @@ export async function syncDrive(tenantId: string, mode: "full" | "delta") {
       const { ingest, cursor: _, ...counts } = report;
       // Workflow-first: the sync workflow starts these runs in its next step (`startIngestRuns`).
       return { ran, ...counts, ingest: ingest.length, ...(workflowFirst ? { startRuns: ingest } : {}) };
-    });
+    };
   });
-  kickRelay();
-  logger.info("drive synced", { tenantId, ...summary });
-  return summary;
 }
-syncDrive.maxRetries = 5;
 
 /**
  * Keeps a change-notification subscription for the drive, pointing at the webhook route. Each sync renews it; a

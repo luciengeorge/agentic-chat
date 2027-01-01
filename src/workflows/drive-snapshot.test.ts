@@ -47,3 +47,13 @@ it("preserves deletes and refuses to replay a delta at another cursor", async ()
   expect(await staged.delta("start")).toEqual(await source.delta());
   await expect(staged.delta("other")).rejects.toThrow();
 });
+
+it.each([undefined, "start"])("stops fetching when the lease is lost (cursor %s)", async (cursor) => {
+  const { source, permissions } = fixture();
+  await expect(
+    fetchDriveSnapshot(source, cursor, async () => {
+      throw new Error("lost lease");
+    }),
+  ).rejects.toThrow("lost lease");
+  expect(permissions).not.toHaveBeenCalled();
+});

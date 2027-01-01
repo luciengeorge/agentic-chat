@@ -8,6 +8,7 @@ import { loadWorld } from "@/fixtures/world";
 import { type AgentRuntime, setAgentRuntime } from "@/lib/agent-runtime";
 import { deliver } from "@/server/plugins/relay-deliver";
 
+import { withDriveLease } from "./drive-lease";
 import { ingestWorkflow } from "./ingest";
 import { ORDINALS_PER_RANGE } from "./ingest-deps";
 import { failIngest } from "./ingest-steps";
@@ -63,6 +64,40 @@ describe.skipIf(!postgresAvailable)("sync and ingest workflows", () => {
 
   afterAll(async () => {
     await stack?.close();
+  });
+
+  it("defers repeated deltas during a crawl without blocking another tenant", async () => {
+    const delta = async () => async () => "delta";
+    const crawl = await withDriveLease(kestrel, async () => {
+      for (let i = 0; i < 6; i++) expect(await withDriveLease(kestrel, delta)).toBeNull();
+      expect(await withDriveLease(stack.tenants.harbour, delta)).toBe("delta");
+      return async () => "full";
+    });
+    expect(crawl).toBe("full");
+    expect(await withDriveLease(kestrel, delta)).toBe("delta");
+  });
+
+  it("allows takeover after expiry but never applies the abandoned snapshot", async () => {
+    let applied = false;
+    const stale = withDriveLease(kestrel, async () => {
+      await stack.t.sql`UPDATE sync_state SET updated_at = now() - interval '6 minutes'
+        WHERE tenant_id = ${kestrel} AND connector = 'workspace' AND scope = 'drive:fetch'`;
+      expect(await withDriveLease(kestrel, async () => async () => "new")).toBe("new");
+      return async () => {
+        applied = true;
+      };
+    });
+    await expect(stale).rejects.toThrow("Drive lease expired before apply");
+    expect(applied).toBe(false);
+  });
+
+  it("releases a failed fetch immediately so the next attempt can proceed", async () => {
+    await expect(
+      withDriveLease(kestrel, async () => {
+        throw new Error("failed fetch");
+      }),
+    ).rejects.toThrow("failed fetch");
+    expect(await withDriveLease(kestrel, async () => async () => "retry")).toBe("retry");
   });
 
   it("syncs a tenant in full: directory, documents with ACLs, an ingest row each, and a subscription", async () => {

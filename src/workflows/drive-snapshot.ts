@@ -5,19 +5,21 @@ import type { Connector, SourceFile } from "#learn/connectors/types";
  * with the connector. The sync algorithms can then replay the same snapshot
  * without holding a database connection over network requests or retries.
  */
-export async function fetchDriveSnapshot(source: Connector, cursor?: string) {
+export async function fetchDriveSnapshot(source: Connector, cursor?: string, heartbeat?: () => Promise<void>) {
   const delta = cursor ? await source.delta(cursor) : undefined;
   const next = delta?.cursor ?? (await source.latestCursor());
   const pages: SourceFile[][] = [];
   const permissions = new Map<string, string[]>();
 
   async function stage(file: SourceFile) {
+    await heartbeat?.();
     permissions.set(file.id, await source.permissions(file.id));
   }
   if (delta) {
     for (const change of delta.changes) if (change.type === "file") await stage(change.file);
   } else {
     for await (const page of source.crawl()) {
+      await heartbeat?.();
       for (const file of page) await stage(file);
       pages.push(page);
     }

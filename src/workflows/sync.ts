@@ -1,4 +1,4 @@
-import { getWorkflowMetadata } from "workflow";
+import { getWorkflowMetadata, sleep } from "workflow";
 
 import { startIngestRuns } from "./ingest-start";
 import { claimOutboxRow, ensureSubscription, syncDirectory, syncDrive } from "./sync-steps";
@@ -27,7 +27,13 @@ export async function syncWorkflow(
     if (!(await claimOutboxRow(tenantId, outboxId, workflowRunId))) return { status: "duplicate" as const };
   }
   const directory = await syncDirectory(tenantId);
-  const drive = await syncDrive(tenantId, mode);
+  // Contention is normal during a long crawl. Wait durably without spending step
+  // retries or dropping a delta requested after the crawl took its starting cursor.
+  let drive = await syncDrive(tenantId, mode);
+  while (drive === null) {
+    await sleep(30_000);
+    drive = await syncDrive(tenantId, mode);
+  }
   if (drive.startRuns?.length) await startIngestRuns(tenantId, drive.startRuns);
   const subscription = options.subscribe === false ? null : await ensureSubscription(tenantId);
   return { status: "synced" as const, directory, drive, subscription };
