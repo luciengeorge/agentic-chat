@@ -69,6 +69,10 @@ const UNCLAIMED_SYNC_DEAD_AFTER = "10 minutes";
  */
 export async function enqueueSync(tx: Tx, tenantId: string, mode: "full" | "delta"): Promise<string | null> {
   const partitionKey = syncPartition(tenantId);
+  // A webhook and the periodic pass may both see an empty queue. Under READ
+  // COMMITTED the separate SELECT after this lock sees the winner's insert.
+  const key = `enqueue:${partitionKey}:${mode}`;
+  await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${key}, 0))`);
   const [waiting] = await tx
     .select({ id: outbox.id })
     .from(outbox)
@@ -212,7 +216,6 @@ export async function relayBatch(
       payload: outbox.payload,
       partitionKey: outbox.partitionKey,
       attempts: outbox.attempts,
-      createdAt: outbox.createdAt,
     })
     .from(outbox)
     .where(and(isNull(outbox.publishedAt), isNull(outbox.failedAt)))
@@ -243,19 +246,18 @@ export type Locked = Tx;
  * ends, so a second relay skips the partition, and no older pending row of it is waiting outside this batch (one
  * another relay has locked, which this batch skipped past), since that row must go first.
  */
-export async function ownPartition(
-  tx: Locked,
-  partitionKey: string,
-  first: { id: string; createdAt: Date },
-): Promise<boolean> {
+export async function ownPartition(tx: Locked, partitionKey: string, first: { id: string }): Promise<boolean> {
   const [lock] = await tx.execute<{ locked: boolean }>(
     sql`SELECT pg_try_advisory_xact_lock(hashtextextended(${partitionKey}, 0)) AS locked`,
   );
   if (!lock.locked) return false;
+  // Keep the boundary in Postgres. A JS Date loses sub-millisecond ordering.
   const older = await tx.execute(sql`
     SELECT 1 FROM ${outbox}
     WHERE ${outbox.partitionKey} = ${partitionKey} AND ${outbox.publishedAt} IS NULL AND ${outbox.failedAt} IS NULL
-      AND (${outbox.createdAt}, ${outbox.id}) < (${first.createdAt.toISOString()}::timestamptz, ${first.id}::uuid)
+      AND (${outbox.createdAt}, ${outbox.id}) < (
+        SELECT candidate.created_at, candidate.id FROM ${outbox} AS candidate WHERE candidate.id = ${first.id}::uuid
+      )
     LIMIT 1`);
   return older.length === 0;
 }

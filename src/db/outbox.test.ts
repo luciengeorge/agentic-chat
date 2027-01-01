@@ -143,6 +143,20 @@ describe.skipIf(!postgresAvailable)("outbox and relay", () => {
     ]);
   });
 
+  it("defers a locked predecessor within the same millisecond", async () => {
+    const [a, b] = await ingest(kestrel, DOC_A, 1, 2);
+    await t.sql`UPDATE outbox SET created_at = CASE WHEN id = ${a}
+      THEN TIMESTAMPTZ '2026-01-01 10:00:00.123100+00'
+      ELSE TIMESTAMPTZ '2026-01-01 10:00:00.123900+00' END`;
+    const { seen, deliver } = recorder();
+    await t.sql.begin(async (tx) => {
+      await tx`SELECT id FROM outbox WHERE id = ${a} FOR UPDATE`;
+      expect((await relayOnce(t.db, deliver)).published).toEqual([]);
+    });
+    expect(seen).toEqual([]);
+    expect((await relayOnce(t.db, deliver)).published).toEqual([a, b]);
+  });
+
   it("lets one relay own a partition: a second skips it, even for rows the first didn't lock", async () => {
     const [a1, a2] = await ingest(kestrel, DOC_A, 1, 2);
     const [b1] = await ingest(kestrel, DOC_B, 1);
@@ -204,6 +218,14 @@ describe.skipIf(!postgresAvailable)("outbox and relay", () => {
     await relayOnce(t.db, deliver);
     expect(seen).toEqual([]);
     expect(await t.sql`SELECT claimed_by FROM outbox WHERE id = ${id}`).toEqual([{ claimed_by: "wrun_first" }]);
+  });
+
+  it("coalesces overlapping sync requests per tenant and mode", async () => {
+    const results = await Promise.all(
+      Array.from({ length: 8 }, () => withTenantOn(t.appDb, kestrel, (tx) => enqueueSync(tx, kestrel, "delta"))),
+    );
+    expect(results.filter(Boolean)).toHaveLength(1);
+    expect(await state()).toHaveLength(1);
   });
 
   it("asks for one sync while one is waiting, and a new one once it's claimed", async () => {
